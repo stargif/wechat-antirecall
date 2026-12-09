@@ -30,10 +30,11 @@
       "slice_sha256": "9c87a1b616b57013e8c997ee3e9c43635ef0696e44b22a7e17be06f02fa74afb",
       "dylib_sha256_fat": "b570a5e8036ee03720cea62708edaec292ebf981b7a4ccd4aad840199c2d54d3",
       "checked_on": "2026-12-09",
-      "method": "对 /Applications/wechat.app（App Store 版 4.2.1）arm64 切片反汇编定位并逐点核对；keeptip 在 Apple Silicon 上启动验证通过",
+      "method": "对 /Applications/wechat.app（App Store 版 4.2.1）arm64 切片反汇编定位并逐点核对；keeptip 在 Apple Silicon 上启动验证通过；keeptip-content 在换了 bundle id 的副本上启动正常、模块激活，runtime/e2e.cpp 全部通过；装到真实微信后撤回提示显示内容",
       "targets_verified": [
         "revoke",
-        "revoke-keeptip"
+        "revoke-keeptip",
+        "revoke-keeptip-content"
       ]
     }
   },
@@ -4551,9 +4552,80 @@
               "asm": "7fe600f9"
             }
           ]
+        },
+        "revoke-keeptip-content": {
+          "binary": "Contents/Resources/wechat.dylib",
+          "entries": [
+            {
+              "arch": "arm64",
+              "addr": "0x4132260",
+              "expected": [
+                "60060034",
+                "33000014"
+              ],
+              "asm": "60060034"
+            },
+            {
+              "arch": "arm64",
+              "addr": "0x4132638",
+              "expected": [
+                "60e600f9"
+              ],
+              "asm": "7fe600f9"
+            },
+            {
+              "arch": "arm64",
+              "addr": "0x14000",
+              "expected": [
+                "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+              ],
+              "asm": "305104f0100240f9500000b400021fd6267804151f2003d51f2003d51f2003d5305104f0100640f9500000b400021fd608004939b32b0315"
+            },
+            {
+              "arch": "arm64",
+              "addr": "0x100001418",
+              "expected": [
+                "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+              ],
+              "asm": "1800008048000000180000000200000000000100000001004065786563757461626c655f706174682f2e2e2f5265736f75726365732f6c6962777861725f7469702e64796c696200",
+              "binary": "Contents/MacOS/WeChat"
+            },
+            {
+              "arch": "arm64",
+              "addr": "0x100000010",
+              "expected": [
+                "3a000000f8130000"
+              ],
+              "asm": "3b00000040140000",
+              "binary": "Contents/MacOS/WeChat"
+            },
+            {
+              "arch": "arm64",
+              "addr": "0x4132040",
+              "expected": [
+                "1a000094"
+              ],
+              "asm": "f087fb96"
+            },
+            {
+              "arch": "arm64",
+              "addr": "0x40deefc",
+              "expected": [
+                "08004939"
+              ],
+              "asm": "49d4fc16"
+            }
+          ],
+          "files": [
+            {
+              "src": "runtime/libwxar_tip.dylib",
+              "dst": "Contents/Resources/libwxar_tip.dylib",
+              "sha256": "a69bd3d544f15577248853953d850b21f7097edb9babba917fabb8dfe11df501"
+            }
+          ]
         }
       },
-      "source": "本机定位：App Store 版 4.2.1（270627）arm64 切片。解析函数 0x41320A8、唯一调用点 0x4132040、Message 终结器 0x40DEEFC（入口 ldrb w8,[x0,#0x240]）；Message 布局相对 4.2.0 整体前移 0x18：serverId 0xE0、sortSeq 0xE8、time 0xFC、content 0x118、finalized 0x240。keeptip-content 已适配且 e2e 通过，但 4.2.1 会拒绝加载任何注入的 dylib（微信启动即退出 255），故本构建只提供 revoke / revoke-keeptip"
+      "source": "本机定位：App Store 版 4.2.1（270627）arm64 切片。解析函数 0x41320A8、唯一调用点 0x4132040、Message 终结器 0x40DEEFC（入口 ldrb w8,[x0,#0x240]）；Message 布局相对 4.2.0 整体前移 0x18：serverId 0xE0、sortSeq 0xE8、time 0xFC、content 0x118、finalized 0x240。4.2.1 的 libwxld 会拒绝 wechat.dylib 上不认识的依赖（error_code -700 dependency closure failed），所以 keeptip-content 的 load command 挂在主程序 Contents/MacOS/WeChat 上，由 runtime/gen_patch.py 生成"
     }
   }
 }

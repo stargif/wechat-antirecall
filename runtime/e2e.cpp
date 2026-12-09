@@ -72,6 +72,11 @@ int main(int, char** v) {
     for (const auto& b : kBuilds)
         if (std::string(b.name) == want) K = &b;
     if (!K) { printf("unknown build %s\n", want); return 2; }
+    // 4.2.1 起模块挂在主程序上，wechat.dylib 不再带 load command，这里替主程序先把它加载进来；
+    // 4.2.0 的 wechat.dylib 自己会加载同一个文件，重复 dlopen 无害。模块缺失时 dlopen 失败，正好测退回
+    std::string tip = v[1];
+    tip = tip.substr(0, tip.rfind('/') + 1) + "libwxar_tip.dylib";
+    if (!off && !dlopen(tip.c_str(), RTLD_NOW)) { printf("dlopen 模块: %.200s\n", dlerror()); return 2; }
     if (!dlopen(v[1], RTLD_NOW | RTLD_LOCAL)) { printf("dlopen: %.200s\n", dlerror()); return 2; }
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
         std::string n = _dyld_get_image_name(i);

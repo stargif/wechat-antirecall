@@ -379,6 +379,34 @@ def plan_points(fh, file_size: int, slices: list[Slice], entries: list[dict]) ->
     return points
 
 
+DEFAULT_BINARY = "Contents/Resources/wechat.dylib"
+
+
+def entries_by_binary(target: dict) -> dict[str, list[dict]]:
+    """补丁点按所在文件分组：条目自己写的 binary 优先，其次是 target 的 binary。
+    4.2.1 起 keeptip-content 要同时改 wechat.dylib 和主程序（load command 挂在主程序上）。"""
+    out: dict[str, list[dict]] = {}
+    for e in target["entries"]:
+        out.setdefault(e.get("binary") or target.get("binary") or DEFAULT_BINARY, []).append(e)
+    return out
+
+
+def plan_targets(app: Path, targets: list[dict]) -> dict[Path, list[PatchPoint]]:
+    """规划这些 target 的全部补丁点（只读），每个文件只打开一次。"""
+    groups: dict[Path, list[dict]] = {}
+    for t in targets:
+        for rel, entries in entries_by_binary(t).items():
+            groups.setdefault(app / rel, []).extend(entries)
+    out: dict[Path, list[PatchPoint]] = {}
+    for path, entries in groups.items():
+        if not path.is_file():
+            raise ToolError(f"缺少 {path}")
+        with open(path, "rb") as fh:
+            size = os.fstat(fh.fileno()).st_size
+            out[path] = plan_points(fh, size, parse_slices(fh, size), entries)
+    return out
+
+
 # ---------------------------------------------------------------- 备份 / 还原
 
 
@@ -949,13 +977,11 @@ def cmd_info(args) -> None:
 
     print()
     info("补丁点现状：")
-    fh = open(ai["dylib"], "rb")
-    try:
-        size = os.fstat(fh.fileno()).st_size
-        slices = parse_slices(fh, size)
-        for tid, t in builds[ai["build"]]["targets"].items():
-            print(f"  {C_DIM}[{tid}]{C_OFF} {t.get('binary','')}")
-            for p in plan_points(fh, size, slices, t["entries"]):
+    for tid, t in builds[ai["build"]]["targets"].items():
+        print(f"  {C_DIM}[{tid}]{C_OFF}")
+        for path, points in plan_targets(app, [t]).items():
+            print(f"    {C_DIM}{path.relative_to(app)}{C_OFF}")
+            for p in points:
                 color = {PRISTINE: C_YELLOW, PATCHED: C_GREEN, UNKNOWN: C_RED}[p.state]
                 label = {
                     PRISTINE: "待修改（当前为原始字节）",
@@ -967,8 +993,6 @@ def cmd_info(args) -> None:
                     f"    0x{p.va:<9x} {p.arch:<7} 当前 {short_hex(p.original)} "
                     f"→ 目标 {short_hex(p.patch)}  {color}{label}{C_OFF}{same}"
                 )
-    finally:
-        fh.close()
 
     rc, _, _ = run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)])
     print()
@@ -1005,24 +1029,8 @@ def cmd_apply(args) -> None:
     targets, want, siblings = variant_targets(db, build, args.variant, args.multi_instance)
 
     # ---- 打开并规划（只读，任何校验失败都在写之前中止）
-    binaries: dict[Path, list[PatchPoint]] = {}
-    sibling_points: list[PatchPoint] = []
-    fh = open(ai["dylib"], "rb")
-    try:
-        size = os.fstat(fh.fileno()).st_size
-        slices = parse_slices(fh, size)
-        for tid in want:
-            t = targets[tid]
-            binpath = app / t.get("binary", "Contents/Resources/wechat.dylib")
-            binaries.setdefault(binpath, []).extend(
-                plan_points(fh, size, slices, t["entries"])
-            )
-        for sib in (targets[t] for t in siblings if t in targets):
-            sibpath = app / sib.get("binary", "Contents/Resources/wechat.dylib")
-            if sibpath == ai["dylib"]:
-                sibling_points += plan_points(fh, size, slices, sib["entries"])
-    finally:
-        fh.close()
+    binaries = plan_targets(app, [targets[tid] for tid in want])
+    sibling_bins = plan_targets(app, [targets[t] for t in siblings if t in targets])
 
     # ★ 安全闸：任何补丁点的当前字节既不是「允许的原始字节」也不是「目标字节」，
     #   说明这不是我们认识的那份 wechat.dylib —— 整体中止，绝不盲写。
@@ -1042,16 +1050,17 @@ def cmd_apply(args) -> None:
         )
 
     # 变体互斥检查：另一个变体独占的补丁点必须是原始状态
-    want_vas = {(str(binpath), p.va) for binpath, pl in binaries.items() for p in pl}
+    # 用文件偏移当键：同一个 VA 在 fat 文件的不同切片里是不同的点
+    want_offs = {(str(binpath), p.file_offset) for binpath, pl in binaries.items() for p in pl}
     leftover = [
-        p for p in sibling_points
-        if (str(ai["dylib"]), p.va) not in want_vas and p.state != PRISTINE
+        (binpath, p) for binpath, pl in sibling_bins.items() for p in pl
+        if (str(binpath), p.file_offset) not in want_offs and p.state != PRISTINE
     ]
     if leftover:
         die(
             "另一个变体的补丁点不是原始字节（上次装的是别的变体，或被其它工具改过），"
             "拒绝在混合状态下继续：\n  "
-            + "\n  ".join(f"0x{p.va:x} 当前 {short_hex(p.original)}" for p in leftover)
+            + "\n  ".join(f"{b.name} 0x{p.va:x} 当前 {short_hex(p.original)}" for b, p in leftover)
             + "\n请先运行 restore 还原，再重新 apply。"
         )
 
@@ -1060,16 +1069,19 @@ def cmd_apply(args) -> None:
     sig_err = signature_error(app)
 
     # ---- 汇总计划
-    to_write = [(pl, p) for pl in binaries.values() for p in pl if p.needs_write]
-    already = [(pl, p) for pl in binaries.values() for p in pl if not p.needs_write]
+    to_write = [(b, p) for b, pl in binaries.items() for p in pl if p.needs_write]
+    already = [(b, p) for b, pl in binaries.items() for p in pl if not p.needs_write]
+
+    def where(b: Path) -> str:
+        return "" if b == ai["dylib"] else f"  （{b.relative_to(app)}）"
 
     print()
     info(f"变体：{C_GREEN}{args.variant}{C_OFF}"
          + ("  + multiInstance" if args.multi_instance else ""))
-    for pl, p in to_write:
-        print(f"  改 0x{p.va:<9x} {p.arch:<7} {short_hex(p.original)} → {short_hex(p.patch)}")
-    for pl, p in already:
-        print(f"  {C_DIM}已是目标状态，跳过 0x{p.va:x}{C_OFF}")
+    for b, p in to_write:
+        print(f"  改 0x{p.va:<9x} {p.arch:<7} {short_hex(p.original)} → {short_hex(p.patch)}{where(b)}")
+    for b, p in already:
+        print(f"  {C_DIM}已是目标状态，跳过 0x{p.va:x}{where(b)}{C_OFF}")
     for _src, dst in new_files:
         print(f"  {'换' if dst.exists() else '加'} {dst.relative_to(app)}")
     if not to_write and not new_files:
@@ -1086,7 +1098,8 @@ def cmd_apply(args) -> None:
     ensure_not_running(app)
     # 关键：真正试开一次，把 macOS「App 管理」这类权限位看不出的拦截提前暴露出来，
     # 而不是等到写完一半才报错
-    ensure_writable_binary(ai["dylib"], app)
+    for b in dict.fromkeys([ai["dylib"], *binaries]):
+        ensure_writable_binary(b, app)
 
     if not args.yes:
         print()
@@ -1117,7 +1130,7 @@ def cmd_apply(args) -> None:
 
     # ---- 事务式写入：先把附带文件放成临时文件，再改字节，最后一步改名就位
     info("写入补丁字节 …")
-    written: list[tuple[PatchPoint, bytes]] = []
+    written: list[tuple[Path, PatchPoint, bytes]] = []
     # 附带文件：tmp=临时文件 dst=目标 old=旧文件暂存 had=原来就有
     staged: list[dict] = []
     try:
@@ -1128,18 +1141,20 @@ def cmd_apply(args) -> None:
             staged.append(f)
             shutil.copyfile(src, f["tmp"])
             os.chmod(f["tmp"], 0o755)
-        with open(ai["dylib"], "r+b") as wf:
-            for _pl, p in to_write:
-                written.append((p, p.original))
-                wf.seek(p.file_offset)
-                wf.write(p.patch)
-            wf.flush()
-            os.fsync(wf.fileno())
-            # 回读确认
-            for _pl, p in to_write:
-                wf.seek(p.file_offset)
-                if wf.read(len(p.patch)) != p.patch:
-                    raise ToolError(f"回读校验失败 @0x{p.va:x}")
+        for b in dict.fromkeys(b for b, _p in to_write):
+            points = [p for b2, p in to_write if b2 == b]
+            with open(b, "r+b") as wf:
+                for p in points:
+                    written.append((b, p, p.original))
+                    wf.seek(p.file_offset)
+                    wf.write(p.patch)
+                wf.flush()
+                os.fsync(wf.fileno())
+                # 回读确认
+                for p in points:
+                    wf.seek(p.file_offset)
+                    if wf.read(len(p.patch)) != p.patch:
+                        raise ToolError(f"回读校验失败 {b.name} @0x{p.va:x}")
         for f in staged:
             if f["had"]:
                 os.replace(f["dst"], f["old"])
@@ -1148,16 +1163,16 @@ def cmd_apply(args) -> None:
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         warn(f"写入中断（{str(e) or type(e).__name__}），正在回滚 …")
         failed = []
-        try:
-            if written:
-                with open(ai["dylib"], "r+b") as wf:
-                    for p, orig in written:
+        for b in dict.fromkeys(b for b, _p, _o in written):
+            try:
+                with open(b, "r+b") as wf:
+                    for _b, p, orig in (w for w in written if w[0] == b):
                         wf.seek(p.file_offset)
                         wf.write(orig)
                     wf.flush()
                     os.fsync(wf.fileno())
-        except OSError as e2:
-            failed.append(e2)
+            except OSError as e2:
+                failed.append(e2)
         for f in staged:
             try:
                 if f["old"].exists():
@@ -1187,8 +1202,10 @@ def cmd_apply(args) -> None:
     # ---- 重签名
     info("重签名（保留 entitlements）…")
     try:
-        # 附带文件可能是刚放进来的，先签它，再签 wechat.dylib
-        resign(app, [dst for _src, dst in files] + [ai["dylib"]])
+        # 附带文件可能是刚放进来的，先签它，再签 wechat.dylib；
+        # 主程序（Contents/MacOS 下）跟着根 bundle 一起签，不单独签
+        nested = [b for b in binaries if b.parent != app / "Contents/MacOS"]
+        resign(app, [dst for _src, dst in files] + list(dict.fromkeys([ai["dylib"], *nested])))
     except ToolError as e:
         print()
         warn("重签名失败。可以从备份还原：")

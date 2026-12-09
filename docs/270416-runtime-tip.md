@@ -92,9 +92,9 @@ clang++ -std=c++17 -DWXAR_NO_INIT runtime/test_tip.cpp -o /tmp/test_tip && /tmp/
 
 # 附录：4.2.1（构建号 270627）适配记录
 
-2026-12-09 微信自动更新到 **4.2.1（270627，App Store 版）**。地址和布局都重新定位了，
-`runtime/wxar_tip.cpp` 也改成了按 `LC_UUID` 认构建号；**但 4.2.1 无法加载注入的 dylib**，
-所以这个构建号只提供 `revoke` / `revoke-keeptip`。
+2026-12-09 微信更新到 **4.2.1（270627，App Store 版）**。地址和布局都重新定位了，
+`runtime/wxar_tip.cpp` 也改成了按 `LC_UUID` 认构建号。4.2.1 新加的加载器会拒绝 `wechat.dylib`
+上不认识的依赖，所以这个构建号的模块改由**主程序**加载（见下文）。
 
 ## 地址与布局差异
 
@@ -109,7 +109,7 @@ clang++ -std=c++17 -DWXAR_NO_INIT runtime/test_tip.cpp -o /tmp/test_tip && /tmp/
 | Message 终结器（桩 2 改写处） | `0x4612e90` | `0x40deefc` |
 | 桩 / 原始入口 | `0x16e00 / 0x16e20 / 0x16e30` | `0x14000 / 0x14020 / 0x14030` |
 | `__DATA` 槽 | `0x9e27f00 / 0x9e27f08` | `0x8a3b000 / 0x8a3b008` |
-| load command 追加位置 | `0x2db8` | `0x2f00`（空白区到 `0x15000`） |
+| load command 追加位置 | `wechat.dylib` 的 `0x2db8` | 主程序 `Contents/MacOS/WeChat` 的 `0x1418`（VA `0x100001418`） |
 
 4.2.1 把 Message 里 `0x48` 之后的字段整体前移了 `0x18` 字节（`0x48` 之前没动）：
 
@@ -132,23 +132,56 @@ clang++ -std=c++17 -DWXAR_NO_INIT runtime/test_tip.cpp -o /tmp/test_tip && /tmp/
 
 `runtime/e2e.cpp` 在打过补丁的副本上（`WXAR_BUILD=270627`）全部通过，说明补丁字节和模块逻辑本身没问题。
 
-## 为什么 4.2.1 用不了 keeptip-content
+## 4.2.1 的模块为什么改由主程序加载
 
-**4.2.1 拒绝加载注入的 dylib，微信启动后约 1 秒退出，退出码 255。** 实测对照：
+### 现象
+
+照 4.2.0 的做法把 load command 加在 `wechat.dylib` 上，**微信启动约 1 秒后退出，退出码 255**：
 
 | 装法 | 结果 |
 |---|---|
 | 只打 `keeptip`（改 1 字节） | 正常启动 |
 | 全套补丁 + 放一个只有 `int x;` 的假模块 | **退出 255** |
-| 全套补丁 + 什么都不放的模块文件缺失 | 正常启动 |
+| 全套补丁 + 模块文件缺失 | 正常启动 |
 | 全套补丁 + 放 `libwxar_tip.dylib`（正式模块） | **退出 255** |
 | 只打 `keeptip`，额外放一个模块文件（不加 load command） | 正常启动 |
 
-也就是：补丁字节、多余的文件都没问题，**只要 `wechat.dylib` 真的去加载那个 dylib 就会退出**。
-用一个 `raise(SIGSTOP)` 的构造函数验证过，构造函数根本没执行（进程没被挂住），所以不是模块代码的问题。
+模块的构造函数根本没执行。可同一个 `wechat.dylib` 用普通 `dlopen` 加载（`runtime/e2e.cpp`）完全正常。
 
-`libwxar_tip.dylib` 的签名、install name、`disable-library-validation` entitlement 都查过，没有异常；
-4.2.1 的内置检查目前没有绕过的办法。等 4.2.1 的注入方案明确后再回来补 `keeptip-content`。
+### 原因
+
+4.2.1 的主程序只链接了 `Frameworks/ld/libwxld.dylib`，入口是它的 `LdMain`。这是微信新加的加载器
+（源码路径里叫 `wcdy_wrapper` / magicdy，支持热更新），`Frameworks/` 下的同名小库只是桩，
+真正的 `Resources/wechat.dylib` 由它来加载。加载前它会自己把 `wechat.dylib` 的依赖整理一遍，
+不在它清单里的库直接判失败，`LdMain` 返回 -1，于是退出码是 255。
+
+失败原因写在沙盒容器里的上报文件 `Data/Documents/app_data/magicdy/report_pending.dat`（JSON）：
+
+```
+"library_name":"wechat.dylib","error_code":-700,"error_msg":"dependency closure failed","error_stage":8
+```
+
+`libwxld.dylib` 里相关的字符串还有 `relative managed path is absent from discovered inventory`、
+`binding-preflight`、`dependency-closure`。模块文件缺失时弱依赖直接跳过，所以不出错。
+排查时用的诊断库插进去也证实了：退出来自 `LdMain` 返回后 dyld 调用的 `exit(-1)`，不是谁主动杀进程。
+
+### 解决
+
+load command 改挂在**主程序** `Contents/MacOS/WeChat` 的 arm64 切片上
+（`LC_LOAD_WEAK_DYLIB @executable_path/../Resources/libwxar_tip.dylib`）。主程序由 dyld 直接加载，
+不经过 `libwxld` 的检查。模块的构造函数本来就只注册 `_dyld_register_func_for_add_image`，
+等 `wechat.dylib` 被加载时按 `LC_UUID` 认出来再填槽，所以模块代码不用改。
+
+`wechat.dylib` 上仍然打桩和两处跳转；模块没加载时槽是 0，桩退回原逻辑（`EXPECT_OFF=1` 的 e2e 覆盖）。
+工具里补丁点可以单独写 `binary`，270627 的两条 load command / 文件头条目就写的是 `Contents/MacOS/WeChat`。
+
+### 验证
+
+- 用独立 bundle id（`com.tencent.xinWeChat.wxartest`，沙盒容器分开，不碰真实数据）的副本启动 30 秒不退出，
+  系统日志出现 `wxar.tip: active (270627)`，加载器不再上报失败；
+- `runtime/e2e.cpp` 在该副本上全部通过（内容、类型、群聊、间隔、并发），`EXPECT_OFF=1` 时退回普通提示；
+- 在已装 `keeptip` 的微信上 `apply --variant keeptip-content --dry-run` 通过，可以直接升级；
+- 用 `install.sh` 装到真实的 4.2.1 上，私聊撤回的提示显示了内容并排在原消息下面（日志 `revoke hit=1 changed=1`、`moved back`）。
 
 ## 后续加新版本时
 
@@ -156,5 +189,8 @@ clang++ -std=c++17 -DWXAR_NO_INIT runtime/test_tip.cpp -o /tmp/test_tip && /tmp/
 2. 改 `runtime/wxar_tip.cpp` 的 `kProfiles` 表（UUID + 地址 + 偏移）和 `runtime/gen_patch.py` 的 `BUILDS` 表
    （桩位、槽位、空洞上限）；
 3. `./runtime/build.sh` 重新编译（会回写 `patches.json` 里的 SHA-256），
-   `python3 runtime/gen_patch.py <构建号> <未打补丁的 arm64 切片> entries.json` 生成补丁字节；
-4. `apply --dry-run` + 副本实打 + `runtime/e2e.cpp` 全绿，**还要确认微信能正常启动**（这次就是卡在这一步）。
+   `python3 runtime/gen_patch.py <构建号> <wechat.dylib 的 arm64 切片> entries.json [主程序的 arm64 切片]`
+   生成补丁字节（切片都取自未打补丁的原版，`lc_host` 为 `main` 时要给主程序切片）；
+4. `apply --dry-run` + 副本实打 + `runtime/e2e.cpp` 全绿，**还要确认微信能正常启动**。
+   启动测试用换了 bundle id 并重签的副本，免得碰真实聊天数据；起不来先看容器里的
+   `app_data/magicdy/report_pending.dat`，加载器会把失败原因写在里面。
