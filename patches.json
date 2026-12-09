@@ -23,6 +23,18 @@
         "revoke",
         "revoke-keeptip"
       ]
+    },
+    "270627": {
+      "app_store_build": true,
+      "arch": "arm64",
+      "slice_sha256": "9c87a1b616b57013e8c997ee3e9c43635ef0696e44b22a7e17be06f02fa74afb",
+      "dylib_sha256_fat": "b570a5e8036ee03720cea62708edaec292ebf981b7a4ccd4aad840199c2d54d3",
+      "checked_on": "2026-12-09",
+      "method": "对 /Applications/wechat.app（App Store 版 4.2.1）arm64 切片反汇编定位并逐点核对；keeptip 在 Apple Silicon 上启动验证通过",
+      "targets_verified": [
+        "revoke",
+        "revoke-keeptip"
+      ]
     }
   },
   "builds": {
@@ -4496,12 +4508,52 @@
             {
               "src": "runtime/libwxar_tip.dylib",
               "dst": "Contents/Resources/libwxar_tip.dylib",
-              "sha256": "8861a5ef56ba582ca77e3ed5a5e01a19f2d7d445768cf9814d761c512448ccd7"
+              "sha256": "a69bd3d544f15577248853953d850b21f7097edb9babba917fabb8dfe11df501"
             }
           ]
         }
       },
       "source": "以 269631 的指令特征在 270416（App Store 版 4.2.0）arm64 切片上唯一匹配，872/872 条归一化指令一致；keeptip 与 keeptip-content 均在 Apple Silicon 上实测有效，私聊、群聊都显示提示。keeptip-content 的桩与跳转由 runtime/gen_patch.py 生成"
+    },
+    "270627": {
+      "targets": {
+        "revoke": {
+          "binary": "Contents/Resources/wechat.dylib",
+          "entries": [
+            {
+              "arch": "arm64",
+              "addr": "0x4132260",
+              "expected": [
+                "60060034"
+              ],
+              "asm": "33000014"
+            }
+          ]
+        },
+        "revoke-keeptip": {
+          "binary": "Contents/Resources/wechat.dylib",
+          "entries": [
+            {
+              "arch": "arm64",
+              "addr": "0x4132260",
+              "expected": [
+                "60060034",
+                "33000014"
+              ],
+              "asm": "60060034"
+            },
+            {
+              "arch": "arm64",
+              "addr": "0x4132638",
+              "expected": [
+                "60e600f9"
+              ],
+              "asm": "7fe600f9"
+            }
+          ]
+        }
+      },
+      "source": "本机定位：App Store 版 4.2.1（270627）arm64 切片。解析函数 0x41320A8、唯一调用点 0x4132040、Message 终结器 0x40DEEFC（入口 ldrb w8,[x0,#0x240]）；Message 布局相对 4.2.0 整体前移 0x18：serverId 0xE0、sortSeq 0xE8、time 0xFC、content 0x118、finalized 0x240。keeptip-content 已适配且 e2e 通过，但 4.2.1 会拒绝加载任何注入的 dylib（微信启动即退出 255），故本构建只提供 revoke / revoke-keeptip"
     }
   }
 }

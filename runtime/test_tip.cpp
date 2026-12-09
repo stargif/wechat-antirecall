@@ -163,13 +163,13 @@ static void hooks() {
     auto* u = reinterpret_cast<uuid_command*>(mh + 1);
     u->cmd = LC_UUID;
     u->cmdsize = sizeof(*u);
-    memcpy(u->uuid, kUUID, 16);
+    memcpy(u->uuid, kProfiles[0].uuid, 16);
     auto load = [&] { g_base = 0; on_image(reinterpret_cast<mach_header*>(m), 0); return g_base != 0; };
     eq("未打补丁不启用", yes(load()), "否");
     uint32_t c1 = enc_branch(0x94000000, kParseCall, kStubParse);
-    uint32_t c2 = enc_branch(0x14000000, kFinalize, kStubFinalize);
+    uint32_t c2 = enc_branch(0x14000000, kProfiles[0].finalize_entry, kStubFinalize);
     memcpy(m + kParseCall, &c1, 4);
-    memcpy(m + kFinalize, &c2, 4);
+    memcpy(m + kProfiles[0].finalize_entry, &c2, 4);
     u->uuid[0] ^= 1;
     eq("UUID 不符不启用", yes(load()), "否");
     u->uuid[0] ^= 1;

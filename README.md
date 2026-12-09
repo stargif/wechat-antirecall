@@ -40,14 +40,14 @@ macOS 提示目录已存在（`already exists`，以前下载过），就改成 
 | 要求 | 说明 |
 |---|---|
 | 电脑 | Apple Silicon（M 系列）的 Mac，macOS 13 或更高。Intel 不支持 |
-| 微信 | 4.x，已收录 43 个构建号（268575 → 270416） |
+| 微信 | 4.x，已收录 44 个构建号（268575 → 270627） |
 | 命令行工具 | 没装过就先运行 `xcode-select --install` |
 
 三种效果，安装时会自动选你的微信版本支持的最好的一种：
 
 | 效果 | 消息留住 | 撤回提示 | 支持的版本 |
 |---|---|---|---|
-| `keeptip-content` | ✓ | 显示撤回的内容 | 仅 **App Store 版 4.2.0（构建号 270416）** |
+| `keeptip-content` | ✓ | 显示撤回的内容 | 仅 **App Store 版 4.2.0（270416）**；4.2.1（270627）只能用 `keeptip` |
 | `keeptip` | ✓ | 普通的「撤回了一条消息」 | 已收录的版本（268880 除外） |
 | `silent` | ✓ | 不提示 | 已收录的版本（270416 除外） |
 
@@ -189,7 +189,7 @@ runtime/wxar_tip.cpp           keeptip-content 的模块源码
 runtime/libwxar_tip.dylib      预编译的模块（SHA-256 登记在 patches.json）
 runtime/test_tip.cpp           单元测试（不需要微信）
 runtime/e2e.cpp                端到端测试（加载打过补丁的 wechat.dylib，不登录、不联网）
-runtime/gen_patch.py           生成 270416 的补丁字节
+runtime/gen_patch.py           按构建号生成补丁字节（270416 / 270627）
 runtime/build.sh               跑测试、重新编译模块并更新登记的 SHA-256
 ```
 

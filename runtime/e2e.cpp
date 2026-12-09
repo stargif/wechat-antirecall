@@ -3,8 +3,10 @@
 //   APP=/path/to/打过补丁的/WeChat.app
 //   clang++ -arch arm64 -std=c++17 runtime/e2e.cpp -o /tmp/e2e \
 //     -Wl,-rpath,"$APP/Contents/Frameworks" -Wl,-rpath,"$APP/Contents/Frameworks/ld"
-//   sandbox-exec -p '(version 1)(allow default)(deny network*)(deny file-write*)' \
+//   WXAR_BUILD=270627 sandbox-exec -p '(version 1)(allow default)(deny network*)(deny file-write*)' \
 //     /tmp/e2e "$APP/Contents/Resources/wechat.dylib"
+//
+// 默认按 270627（4.2.1）跑；测 270416（4.2.0）时加 WXAR_BUILD=270416。
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <unistd.h>
@@ -20,16 +22,31 @@
 static uintptr_t B;
 static std::atomic<int> bad{0};
 
+struct Build {
+    const char* name;
+    uintptr_t ctor;  // 0 = 用 calloc 的零对象即可
+    uintptr_t settype;
+    uintptr_t finalize;
+    uintptr_t slot_parse, slot_finalize;
+    size_t sender, content, id, time, seq, extinfo;
+};
+
+static const Build kBuilds[] = {
+    {"270416", 0xa78fc0, 0x4612884, 0x4612e90, 0x9e27f00, 0x9e27f08, 0x48, 0x130, 0xF8, 0x114, 0x100, 0x220},
+    {"270627", 0, 0x40e25e0, 0x40deefc, 0x8a3b000, 0x8a3b008, 0x48, 0x118, 0xE0, 0xFC, 0xE8, 0x208},
+};
+static const Build* K;
+
 struct Msg {
     uint8_t* p = (uint8_t*)calloc(1, 0x400);
-    Msg() { ((void* (*)(void*))(B + 0xa78fc0))(p); }
+    Msg() { if (K->ctor) ((void* (*)(void*))(B + K->ctor))(p); }
     std::string& s(size_t o) { return *(std::string*)(p + o); }
     void make(uint32_t type, uint64_t id, const std::string& content, const std::string& sender = "") {
-        s(0x48) = sender;
-        s(0x130) = content;
-        *(uint64_t*)(p + 0xF8) = id;
-        ((void (*)(void*, uint32_t))(B + 0x4612884))(p, type);
-        ((uint64_t(*)(void*, uint32_t))(B + 0x4612e90))(p, 1);
+        s(K->sender) = sender;
+        s(K->content) = content;
+        *(uint64_t*)(p + K->id) = id;
+        ((void (*)(void*, uint32_t))(B + K->settype))(p, type);
+        ((uint64_t (*)(void*, uint32_t))(B + K->finalize))(p, 1);
     }
 };
 
@@ -38,7 +55,7 @@ static std::string recall(uint64_t id, const std::string& tip) {
     m.make(10002, id + 1, "<sysmsg type=\"revokemsg\"><revokemsg><session>x</session><msgid>1</msgid><newmsgid>" +
                               std::to_string(id) + "</newmsgid><replacemsg><![CDATA[" + tip +
                               "]]></replacemsg></revokemsg></sysmsg>");
-    uint8_t* c = *(uint8_t**)(m.p + 0x220);
+    uint8_t* c = *(uint8_t**)(m.p + K->extinfo);
     if (!c) return "(无内容对象)";
     if (*(uint64_t*)(c + 0x1c8) != 0) { bad++; printf("FAIL newmsgid 未清零\n"); }
     return *(std::string*)(c + 0x1d0);
@@ -51,6 +68,10 @@ static void check(const char* name, const std::string& got, const std::string& w
 
 int main(int, char** v) {
     bool off = getenv("EXPECT_OFF") != nullptr;  // 模块缺失时应退回普通提示
+    const char* want = getenv("WXAR_BUILD") ? getenv("WXAR_BUILD") : "270627";
+    for (const auto& b : kBuilds)
+        if (std::string(b.name) == want) K = &b;
+    if (!K) { printf("unknown build %s\n", want); return 2; }
     if (!dlopen(v[1], RTLD_NOW | RTLD_LOCAL)) { printf("dlopen: %.200s\n", dlerror()); return 2; }
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
         std::string n = _dyld_get_image_name(i);
@@ -58,8 +79,8 @@ int main(int, char** v) {
         if (n.size() > 23 && n.compare(n.size() - 23, 23, "/Resources/wechat.dylib") == 0)
             B = (uintptr_t)_dyld_get_image_header(i);
     }
-    bool on = *(uintptr_t*)(B + 0x9e27f00) && *(uintptr_t*)(B + 0x9e27f08);
-    printf("挂钩%s\n", on ? "已启用" : "未启用");
+    bool on = *(uintptr_t*)(B + K->slot_parse) && *(uintptr_t*)(B + K->slot_finalize);
+    printf("挂钩%s（%s）\n", on ? "已启用" : "未启用", K->name);
     if (on == off) bad++;
 
     const std::string t = "\"张三\" 撤回了一条消息", p = "\"张三\" 撤回了";
@@ -88,20 +109,21 @@ int main(int, char** v) {
     {
         uint64_t id = 7000000000000000031ull;
         Msg o;
-        *(uint32_t*)(o.p + 0x114) = 1700000000;
-        *(uint64_t*)(o.p + 0x100) = 1700000000000ull;
+        *(uint32_t*)(o.p + K->time) = 1700000000;
+        *(uint64_t*)(o.p + K->seq) = 1700000000000ull;
         o.make(1, id, "位置");
         Msg r;
-        *(uint32_t*)(r.p + 0x114) = 1700000090;
-        *(uint64_t*)(r.p + 0x100) = 1700000090000ull;
+        *(uint32_t*)(r.p + K->time) = 1700000090;
+        *(uint64_t*)(r.p + K->seq) = 1700000090000ull;
         r.make(10002, id + 1, "<sysmsg type=\"revokemsg\"><revokemsg><session>x</session><msgid>1</msgid><newmsgid>" +
                                   std::to_string(id) + "</newmsgid><replacemsg><![CDATA[" + t +
                                   "]]></replacemsg></revokemsg></sysmsg>");
-        uint8_t* c = *(uint8_t**)(r.p + 0x220);
+        uint8_t* c = *(uint8_t**)(r.p + K->extinfo);
         check("间隔", c ? *(std::string*)(c + 0x1d0) : "(无内容对象)", off ? t : t + "：「位置」（发出 1 分 30 秒后）");
-        ((uint64_t(*)(void*, uint32_t))(B + 0x4612e90))(r.p, 1);  // 微信会重复终结，结果应不变
-        check("间隔（重复终结）", c ? *(std::string*)(c + 0x1d0) : "(无内容对象)", off ? t : t + "：「位置」（发出 1 分 30 秒后）");
-        check("位置", std::to_string(*(uint32_t*)(r.p + 0x114)) + "/" + std::to_string(*(uint64_t*)(r.p + 0x100)),
+        ((uint64_t(*)(void*, uint32_t))(B + K->finalize))(r.p, 1);  // 微信会重复终结，结果应不变
+        check("间隔（重复终结）", c ? *(std::string*)(c + 0x1d0) : "(无内容对象)",
+              off ? t : t + "：「位置」（发出 1 分 30 秒后）");
+        check("位置", std::to_string(*(uint32_t*)(r.p + K->time)) + "/" + std::to_string(*(uint64_t*)(r.p + K->seq)),
               off ? "1700000090/1700000090000" : "1700000000/1700000000999");
     }
 

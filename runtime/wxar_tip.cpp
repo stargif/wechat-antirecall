@@ -1,4 +1,4 @@
-// wxar_tip —— 让微信的撤回提示显示具体内容（微信 4.2.0 / build 270416 / arm64）
+// wxar_tip —— 让微信的撤回提示显示具体内容（微信 4.2.0 / 4.2.1 / arm64）
 //
 // 由 wechat.dylib 通过 LC_LOAD_WEAK_DYLIB 加载。wechat.dylib 里有两处静态跳转，
 // 经由 __TEXT 头部空白区的两段小桩，间接跳到本模块写入的两个函数指针：
@@ -7,6 +7,7 @@
 //   SLOT_PARSE     撤回解析函数：提示文案填好后，按 newmsgid 查表并改写提示
 //
 // 指针为 0（本模块没加载 / 构建号不符）时，小桩直接走原逻辑，等价于 keeptip。
+// 模块按 LC_UUID 认构建号，目前收录 270416（4.2.0）与 270627（4.2.1）。
 //
 // 隐私：缓存只在进程内存里，不写盘、不联网；日志只有计数和类型，没有聊天内容。
 
@@ -16,6 +17,7 @@
 #include <os/log.h>
 
 #include <algorithm>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -25,31 +27,80 @@
 
 namespace wxar {
 
-// ------------------------------------------------------------ 构建号 270416
+// 调试版（-DWXAR_DEBUG）把过程写进容器的 Documents/app_data/wxar_dbg.log；发布版为空操作。
+#ifdef WXAR_DEBUG
+static void dbg(const char* fmt, ...) {
+    static FILE* f = nullptr;
+    if (!f) {
+        const char* h = getenv("HOME");
+        char p[512];
+        snprintf(p, sizeof p, "%s/Documents/app_data/wxar_dbg.log", h ? h : "/tmp");
+        f = fopen(p, "a");
+    }
+    if (!f) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    fflush(f);
+}
+#else
+#define dbg(...) ((void)0)
+#endif
 
-constexpr uint8_t kUUID[16] = {0xEB, 0x2B, 0xC5, 0x53, 0x17, 0xD1, 0x37, 0xDD,
-                               0x97, 0x7E, 0x25, 0x6D, 0xCB, 0xDE, 0xFE, 0xFE};
+// ------------------------------------------------------------ 构建号档案
+//
+// 4.2.1（270627）把 Message 里 0x48 之后的字段整体前移了 0x18 字节：
+//   serverId 0xF8→0xE0、sortSeq 0x100→0xE8、time 0x114→0xFC、
+//   content 0x130→0x118、finalized 0x258→0x240。
+// type/subtype 与 sender 没动；撤回对象（+0x1A8/+0x1C8/+0x1D0）也没动。
 
-constexpr uintptr_t kParseOrig = 0x4666c28;    // 撤回 XML 解析函数
-constexpr uintptr_t kParseCall = 0x4666ba4;    // 它唯一的调用点（已改为 bl 桩 1）
-constexpr uintptr_t kFinalize = 0x4612e90;     // Message 终结器入口（已改为 b 桩 2）
-constexpr uintptr_t kStubParse = 0x16e00;      // 桩 1
-constexpr uintptr_t kStubFinalize = 0x16e20;   // 桩 2
-constexpr uintptr_t kFinalizeOrig = 0x16e30;   // 桩 2 里的「原始入口」
-constexpr uintptr_t kSlotParse = 0x9e27f00;    // __DATA 末尾零填充空洞
-constexpr uintptr_t kSlotFinalize = 0x9e27f08;
+struct Profile {
+    const char* build;
+    uint8_t uuid[16];
+    uintptr_t parse_orig;      // 撤回 XML 解析函数
+    uintptr_t parse_call;      // 它唯一的调用点（已改为 bl 桩 1）
+    uintptr_t finalize_entry;  // Message 终结器入口（已改为 b 桩 2）
+    uintptr_t stub_parse;      // 桩 1
+    uintptr_t stub_finalize;   // 桩 2
+    uintptr_t finalize_orig;   // 桩 2 里的「原始入口」
+    uintptr_t slot_parse;      // __DATA 末尾零填充空洞
+    uintptr_t slot_finalize;
+    size_t msg_type, msg_subtype, msg_sender, msg_server_id, msg_content, msg_sort_seq, msg_time,
+        msg_finalized;
+};
 
-// Message 布局
-constexpr size_t kMsgType = 0x0C;
-constexpr size_t kMsgSubType = 0x10;
-constexpr size_t kMsgSender = 0x48;    // std::string
-constexpr size_t kMsgServerId = 0xF8;  // uint64
-constexpr size_t kMsgContent = 0x130;  // std::string
-constexpr size_t kMsgSortSeq = 0x100;  // uint64，聊天里的排序号 = 时间 * 1000 + 序号
-constexpr size_t kMsgTime = 0x114;     // uint32，秒
-constexpr size_t kMsgFinalized = 0x258;
+static constexpr Profile kProfiles[] = {
+    {"270416",
+     {0xEB, 0x2B, 0xC5, 0x53, 0x17, 0xD1, 0x37, 0xDD, 0x97, 0x7E, 0x25, 0x6D, 0xCB, 0xDE, 0xFE, 0xFE},
+     0x4666c28, 0x4666ba4, 0x4612e90, 0x16e00, 0x16e20, 0x16e30, 0x9e27f00, 0x9e27f08,
+     0x0C, 0x10, 0x48, 0xF8, 0x130, 0x100, 0x114, 0x258},
+    {"270627",
+     {0x4C, 0x4C, 0x44, 0x41, 0x55, 0x55, 0x31, 0x44, 0xA1, 0x09, 0x5A, 0x86, 0xA8, 0x7D, 0xBF, 0x95},
+     0x41320a8, 0x4132040, 0x40deefc, 0x14000, 0x14020, 0x14030, 0x8a3b000, 0x8a3b008,
+     0x0C, 0x10, 0x48, 0xE0, 0x118, 0xE8, 0xFC, 0x240},
+};
 
-// 撤回（sysmsg）对象布局
+// 当前生效的构建；默认第一个（单元测试按它的布局构造假对象）
+static uintptr_t kParseOrig = kProfiles[0].parse_orig;
+static uintptr_t kParseCall = kProfiles[0].parse_call;
+static uintptr_t kStubParse = kProfiles[0].stub_parse;
+static uintptr_t kStubFinalize = kProfiles[0].stub_finalize;
+static uintptr_t kFinalizeOrig = kProfiles[0].finalize_orig;
+static uintptr_t kSlotParse = kProfiles[0].slot_parse;
+static uintptr_t kSlotFinalize = kProfiles[0].slot_finalize;
+
+static size_t kMsgType = kProfiles[0].msg_type;
+static size_t kMsgSubType = kProfiles[0].msg_subtype;
+static size_t kMsgSender = kProfiles[0].msg_sender;
+static size_t kMsgServerId = kProfiles[0].msg_server_id;
+static size_t kMsgContent = kProfiles[0].msg_content;
+static size_t kMsgSortSeq = kProfiles[0].msg_sort_seq;
+static size_t kMsgTime = kProfiles[0].msg_time;
+static size_t kMsgFinalized = kProfiles[0].msg_finalized;
+
+// 撤回（sysmsg）对象布局（两个版本相同）
 constexpr size_t kSysType = 0x1A8;     // std::string
 constexpr size_t kSysReplace = 0x1D0;  // std::string
 
@@ -451,12 +502,14 @@ using ParseFn = uint64_t (*)(void*, const std::string*, bool*);
 using FinalizeFn = uint64_t (*)(void*, uint32_t);
 
 static uint64_t hook_parse(void* self, const std::string* xml, bool* flag) {
+    dbg("parse self=%p xml=%p", self, (const void*)xml);
     uint64_t r = reinterpret_cast<ParseFn>(base() + kParseOrig)(self, xml, flag);
     if ((uint32_t)r != 0) rewrite(self, xml);
     return r;
 }
 
 static uint64_t hook_finalize(void* msg, uint32_t force) {
+    dbg("finalize msg=%p force=%u flag=%d", msg, force, (int)field<uint8_t>(msg, kMsgFinalized));
     bool skip = field<uint8_t>(msg, kMsgFinalized) == 1 && force == 0;
     uint64_t r = reinterpret_cast<FinalizeFn>(base() + kFinalizeOrig)(msg, force);
     if (!skip) {
@@ -468,15 +521,19 @@ static uint64_t hook_finalize(void* msg, uint32_t force) {
 
 // ------------------------------------------------------------ 装载
 
-static bool uuid_matches(const mach_header_64* mh) {
+static const Profile* pick_profile(const mach_header_64* mh) {
     auto p = reinterpret_cast<const uint8_t*>(mh + 1);
     for (uint32_t i = 0; i < mh->ncmds; i++) {
         auto lc = reinterpret_cast<const load_command*>(p);
-        if (lc->cmd == LC_UUID)
-            return memcmp(reinterpret_cast<const uuid_command*>(lc)->uuid, kUUID, 16) == 0;
+        if (lc->cmd == LC_UUID) {
+            auto uuid = reinterpret_cast<const uuid_command*>(lc)->uuid;
+            for (const auto& prof : kProfiles)
+                if (memcmp(uuid, prof.uuid, 16) == 0) return &prof;
+            return nullptr;
+        }
         p += lc->cmdsize;
     }
-    return false;
+    return nullptr;
 }
 
 static uint32_t enc_branch(uint32_t op, uintptr_t from, uintptr_t to) {
@@ -485,14 +542,35 @@ static uint32_t enc_branch(uint32_t op, uintptr_t from, uintptr_t to) {
 
 static void on_image(const mach_header* mh32, intptr_t) {
     auto mh = reinterpret_cast<const mach_header_64*>(mh32);
+    dbg("on_image %p magic=%x cpu=%d ncmds=%u", (const void*)mh32, mh->magic, (int)mh->cputype, (unsigned)mh->ncmds);
     if (mh->magic != MH_MAGIC_64 || mh->cputype != CPU_TYPE_ARM64 || base()) return;
-    if (!uuid_matches(mh)) return;
+    const Profile* prof = pick_profile(mh);
+    dbg("profile=%s", prof ? prof->build : "none");
+    if (!prof) return;
     uintptr_t addr = reinterpret_cast<uintptr_t>(mh);
+    // 切到该构建的地址与布局；必须在 g_base 之前设好，hook 里会用到
+    kParseOrig = prof->parse_orig;
+    kParseCall = prof->parse_call;
+    kStubParse = prof->stub_parse;
+    kStubFinalize = prof->stub_finalize;
+    kFinalizeOrig = prof->finalize_orig;
+    kSlotParse = prof->slot_parse;
+    kSlotFinalize = prof->slot_finalize;
+    kMsgType = prof->msg_type;
+    kMsgSubType = prof->msg_subtype;
+    kMsgSender = prof->msg_sender;
+    kMsgServerId = prof->msg_server_id;
+    kMsgContent = prof->msg_content;
+    kMsgSortSeq = prof->msg_sort_seq;
+    kMsgTime = prof->msg_time;
+    kMsgFinalized = prof->msg_finalized;
     // 两处跳转必须正好是我们打的补丁，否则什么都不做
     if (*reinterpret_cast<const uint32_t*>(addr + kParseCall) !=
             enc_branch(0x94000000, kParseCall, kStubParse) ||
-        *reinterpret_cast<const uint32_t*>(addr + kFinalize) !=
-            enc_branch(0x14000000, kFinalize, kStubFinalize)) {
+        *reinterpret_cast<const uint32_t*>(addr + prof->finalize_entry) !=
+            enc_branch(0x14000000, prof->finalize_entry, kStubFinalize)) {
+        dbg("patch mismatch: %08x %08x", *reinterpret_cast<const uint32_t*>(addr + kParseCall),
+            *reinterpret_cast<const uint32_t*>(addr + prof->finalize_entry));
         os_log(logger(), "patch bytes mismatch, inactive");
         return;
     }
@@ -501,7 +579,8 @@ static void on_image(const mach_header* mh32, intptr_t) {
                      reinterpret_cast<uintptr_t>(&hook_finalize), __ATOMIC_RELEASE);
     __atomic_store_n(reinterpret_cast<uintptr_t*>(addr + kSlotParse),
                      reinterpret_cast<uintptr_t>(&hook_parse), __ATOMIC_RELEASE);
-    os_log(logger(), "active");
+    dbg("active %s base=%p", prof->build, (void*)addr);
+    os_log(logger(), "active (%{public}s)", prof->build);
 }
 
 #ifndef WXAR_NO_INIT
