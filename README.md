@@ -142,6 +142,20 @@ macOS 的「App 管理」保护。到 **系统设置 → 隐私与安全性 → 
 **有时提示里没有内容，只有「撤回了一条消息」**
 `keeptip-content` 只认得**本次启动微信之后**收到或加载过的消息，更早的查不到。
 
+**截图 / 录屏时微信窗口不见了**
+不是本工具的补丁造成的，是微信自己的行为：主窗口带有 `HiddenWhenScreenShot`，配置键 `gScreenShotHideWindow`
+（4.2.x 的设置界面里没有这个开关）。完全退出微信后执行：
+
+```bash
+for d in com.tencent.xinWeChat com.tencent.xinWeChat2; do
+  defaults write "$d" gScreenShotHideWindow -bool false
+  defaults write "$d" HiddenWhenScreenShot -bool false
+done
+```
+
+再打开微信即可。想恢复「共享屏幕 / 投屏时隐藏」的隐私效果，把 `false` 改成 `true`。
+如果**所有**窗口都截不到（不只微信），那是截图工具缺「屏幕录制」权限，到系统设置里给它打开。
+
 **系统「分享」菜单里的微信不能用了**
 重签名后不再是腾讯的签名，系统会拒绝它访问腾讯的共享容器，依赖它的系统集成可能失效。
 
